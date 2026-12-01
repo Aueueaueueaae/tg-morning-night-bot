@@ -3,7 +3,8 @@
 import html
 import logging
 import re
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -18,6 +19,7 @@ from aiogram.types import (
 )
 
 from db import Database
+from scheduler import DailyScheduler
 from timezones import TZ_OPTIONS, resolve_timezone, tz_label
 
 log = logging.getLogger(__name__)
@@ -35,6 +37,9 @@ class Form(StatesGroup):
     waiting_text = State()
     waiting_add_user = State()
     waiting_remove_user = State()
+    waiting_ad_text = State()
+    waiting_ad_timer = State()
+    waiting_ad_time = State()
 
 
 # ---------------------------------------------------------------- утилиты
@@ -54,7 +59,8 @@ def panel_text(db: Database) -> str:
         f"🌅 Доброе утро: <b>{settings['morning_time']}</b>\n"
         f"🌙 Спокойной ночи: <b>{settings['evening_time']}</b>\n"
         f"🌍 Часовой пояс: <b>{html.escape(tz_label(settings['timezone']))}</b>\n"
-        f"👥 Получателей: <b>{db.count_users()}</b>\n\n"
+        f"👥 Получателей: <b>{db.count_users()}</b>\n"
+        f"📢 Реклама: {'запланирована' if settings.get('ad_at') else 'нет'}\n\n"
         "Бот отправляет оба сообщения каждый день сам, каждое в своё время. "
         "Время можно менять в любой момент — изменения применятся сразу."
     )
@@ -75,6 +81,13 @@ def panel_kb(db: Database) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text=f"🌙 Спокойной ночи — {settings['evening_time']}",
                     callback_data="set:evening",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📢 Реклама"
+                    + (" (запланирована)" if settings.get("ad_at") else ""),
+                    callback_data="ad:menu",
                 )
             ],
             [
@@ -143,6 +156,127 @@ def timezones_kb() -> InlineKeyboardMarkup:
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_dt(ts: int, tz_name: str) -> str:
+    dt = datetime.fromtimestamp(ts, resolve_timezone(tz_name))
+    return dt.strftime("%d.%m.%Y %H:%M")
+
+
+def ad_cancel_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✖️ Отмена", callback_data="ad:menu")]
+        ]
+    )
+
+
+def ad_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Да, отправить всем", callback_data="ad:now_yes"
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="ad:menu")],
+        ]
+    )
+
+
+def ad_timer_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="5 минут", callback_data="ad:delay:5"),
+                InlineKeyboardButton(text="15 минут", callback_data="ad:delay:15"),
+            ],
+            [
+                InlineKeyboardButton(text="30 минут", callback_data="ad:delay:30"),
+                InlineKeyboardButton(text="1 час", callback_data="ad:delay:60"),
+            ],
+            [
+                InlineKeyboardButton(text="3 часа", callback_data="ad:delay:180"),
+                InlineKeyboardButton(text="24 часа", callback_data="ad:delay:1440"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✍️ Своё число минут", callback_data="ad:timer_custom"
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data="ad:menu")],
+        ]
+    )
+
+
+def ad_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
+    settings = db.get_settings()
+    text = (settings.get("ad_text", "") or "").strip()
+    raw = (settings.get("ad_at", "") or "").strip()
+    tz_name = settings.get("timezone", "Europe/Moscow")
+
+    scheduled = False
+    status = "не запланирована"
+    if raw:
+        try:
+            ts = int(raw)
+        except ValueError:
+            ts = 0
+        if ts:
+            status = (
+                f"запланирована на <b>{format_dt(ts, tz_name)}</b> "
+                f"({html.escape(tz_label(tz_name))})"
+            )
+            scheduled = True
+
+    if text:
+        preview = html.escape(text[:500]) + ("…" if len(text) > 500 else "")
+    else:
+        preview = "<i>текст не задан</i>"
+
+    lines = [
+        "📢 <b>Реклама</b>",
+        "",
+        f"Статус: {status}",
+        f"👥 Получателей: <b>{db.count_users()}</b>",
+        "",
+        "Текст:",
+        preview,
+        "",
+        "Отправляется только по вашему запуску — один раз, без ежедневного повтора.",
+    ]
+    if settings.get("enabled") != "1":
+        lines += [
+            "",
+            "⚠️ Основная рассылка на паузе — реклама не отправится, пока не включите.",
+        ]
+
+    rows = [
+        [InlineKeyboardButton(text="✏️ Изменить текст", callback_data="ad:text")],
+        [InlineKeyboardButton(text="🚀 Отправить сейчас", callback_data="ad:now")],
+        [
+            InlineKeyboardButton(text="⏱ Таймер", callback_data="ad:timer"),
+            InlineKeyboardButton(text="🕒 На время", callback_data="ad:time"),
+        ],
+    ]
+    if scheduled:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="❌ Отменить запланированную", callback_data="ad:cancel"
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_ad(event: Message | CallbackQuery, db: Database) -> None:
+    text, keyboard = ad_view(db)
+    if isinstance(event, CallbackQuery):
+        await safe_edit(event.message, text, reply_markup=keyboard, parse_mode="HTML")
+    else:
+        await event.answer(text, reply_markup=keyboard, parse_mode="HTML")
 
 
 async def show_menu(event: Message | CallbackQuery, db: Database) -> None:
@@ -544,6 +678,296 @@ async def cb_cancel(
     await state.clear()
     await show_menu(callback, db)
     await callback.answer("Отменено")
+
+
+# ---------------------------------------------------------------- реклама
+
+
+@router.callback_query(F.data == "ad:menu")
+async def cb_ad_menu(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    await state.clear()
+    await show_ad(callback, db)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ad:text")
+async def cb_ad_text(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    await state.set_state(Form.waiting_ad_text)
+    current = (db.get_setting("ad_text", "") or "").strip()
+    preview = html.escape(current[:400]) + ("…" if len(current) > 400 else "")
+    if not current:
+        preview = "<i>пока не задан</i>"
+    await safe_edit(
+        callback.message,
+        "✏️ Пришлите текст рекламного сообщения.\n\n"
+        f"Текущий текст:\n{preview}",
+        reply_markup=ad_cancel_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ad:now")
+async def cb_ad_now(callback: CallbackQuery, db: Database) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    text = (db.get_setting("ad_text", "") or "").strip()
+    if not text:
+        await callback.answer("Сначала задайте текст рекламы", show_alert=True)
+        return
+    preview = html.escape(text[:500]) + ("…" if len(text) > 500 else "")
+    await safe_edit(
+        callback.message,
+        "⚠️ <b>Отправить рекламу всем получателям сейчас?</b>\n\n"
+        f"Получателей: <b>{db.count_users()}</b>\n\n"
+        f"{preview}\n\n"
+        "Запланированная реклама, если была, будет отменена.",
+        reply_markup=ad_confirm_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ad:now_yes")
+async def cb_ad_now_yes(
+    callback: CallbackQuery, db: Database, scheduler: DailyScheduler
+) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    text = (db.get_setting("ad_text", "") or "").strip()
+    if not text:
+        await callback.answer("Сначала задайте текст рекламы", show_alert=True)
+        return
+
+    db.set_setting("ad_at", "")
+    await callback.answer("Отправляю рекламу…")
+    sent, failed = await scheduler.broadcast(text, "Реклама")
+    await callback.message.answer(
+        f"✅ Реклама отправлена.\n"
+        f"Доставлено: <b>{sent}</b>\nОшибок: <b>{failed}</b>",
+        parse_mode="HTML",
+    )
+    await show_ad(callback, db)
+
+
+@router.callback_query(F.data == "ad:timer")
+async def cb_ad_timer(callback: CallbackQuery, db: Database) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    await safe_edit(
+        callback.message,
+        "⏱ Через сколько отправить рекламу?",
+        reply_markup=ad_timer_kb(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ad:time")
+async def cb_ad_time(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    await state.set_state(Form.waiting_ad_time)
+    tz_name = db.get_setting("timezone", "Europe/Moscow") or "Europe/Moscow"
+    await safe_edit(
+        callback.message,
+        "🕒 Введите время отправки рекламы в формате <b>ЧЧ:ММ</b>.\n\n"
+        "Если сегодня это время уже прошло, реклама уйдёт завтра. "
+        f"Часовой пояс: <b>{html.escape(tz_label(tz_name))}</b>.",
+        reply_markup=ad_cancel_kb(),
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ad:timer_custom")
+async def cb_ad_timer_custom(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    await state.set_state(Form.waiting_ad_timer)
+    await safe_edit(
+        callback.message,
+        "⏱ Через сколько минут отправить рекламу?\n"
+        "Пришлите число от 1 до 10080 (7 дней).",
+        reply_markup=ad_cancel_kb(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("ad:delay:"))
+async def cb_ad_delay(callback: CallbackQuery, db: Database) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    try:
+        minutes = int(callback.data.rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный таймер", show_alert=True)
+        return
+    if not 1 <= minutes <= 10080:
+        await callback.answer("Некорректный таймер", show_alert=True)
+        return
+
+    text = (db.get_setting("ad_text", "") or "").strip()
+    if not text:
+        await callback.answer("Сначала задайте текст рекламы", show_alert=True)
+        return
+
+    ts = int(time.time()) + minutes * 60
+    db.set_setting("ad_at", str(ts))
+    await show_ad(callback, db)
+    tz_name = db.get_setting("timezone", "Europe/Moscow") or "Europe/Moscow"
+    await callback.answer(f"Запланировано на {format_dt(ts, tz_name)}")
+
+
+@router.callback_query(F.data == "ad:cancel")
+async def cb_ad_cancel(callback: CallbackQuery, db: Database) -> None:
+    if not await ensure_admin(callback, db):
+        return
+    db.set_setting("ad_at", "")
+    await show_ad(callback, db)
+    await callback.answer("Запланированная реклама отменена")
+
+
+@router.message(Form.waiting_ad_text, F.text)
+async def save_ad_text(message: Message, state: FSMContext, db: Database) -> None:
+    if not db.is_admin(message.from_user.id):
+        return
+    text = message.text or ""
+    if not text.strip():
+        await message.answer(
+            "❌ Текст не может быть пустым.", reply_markup=ad_cancel_kb()
+        )
+        return
+    if telegram_len(text) > 4096:
+        await message.answer(
+            "❌ Слишком длинный текст: Telegram принимает до 4096 символов.",
+            reply_markup=ad_cancel_kb(),
+        )
+        return
+
+    db.set_setting("ad_text", text)
+    await state.clear()
+    await message.answer("✅ Текст рекламы обновлён.")
+    await show_ad(message, db)
+
+
+@router.message(Form.waiting_ad_text)
+async def bad_ad_text(message: Message) -> None:
+    await message.answer(
+        "Нужен текст рекламного сообщения. Отправьте его текстом.",
+        reply_markup=ad_cancel_kb(),
+    )
+
+
+@router.message(Form.waiting_ad_timer, F.text)
+async def save_ad_timer(message: Message, state: FSMContext, db: Database) -> None:
+    if not db.is_admin(message.from_user.id):
+        return
+    raw = message.text.strip()
+    if not raw.isdigit():
+        await message.answer(
+            "❌ Пришлите число минут, например <code>30</code>.",
+            reply_markup=ad_cancel_kb(),
+            parse_mode="HTML",
+        )
+        return
+    minutes = int(raw)
+    if not 1 <= minutes <= 10080:
+        await message.answer(
+            "❌ Допустимо от 1 до 10080 минут (7 дней).",
+            reply_markup=ad_cancel_kb(),
+        )
+        return
+
+    text = (db.get_setting("ad_text", "") or "").strip()
+    if not text:
+        await state.clear()
+        await message.answer("⚠️ Сначала задайте текст рекламы.")
+        await show_ad(message, db)
+        return
+
+    ts = int(time.time()) + minutes * 60
+    db.set_setting("ad_at", str(ts))
+    await state.clear()
+    tz_name = db.get_setting("timezone", "Europe/Moscow") or "Europe/Moscow"
+    await message.answer(
+        f"✅ Реклама запланирована на <b>{format_dt(ts, tz_name)}</b>.",
+        parse_mode="HTML",
+    )
+    await show_ad(message, db)
+
+
+@router.message(Form.waiting_ad_timer)
+async def bad_ad_timer(message: Message) -> None:
+    await message.answer(
+        "Отправьте число минут или нажмите «Отмена».",
+        reply_markup=ad_cancel_kb(),
+    )
+
+
+@router.message(Form.waiting_ad_time, F.text)
+async def save_ad_time(message: Message, state: FSMContext, db: Database) -> None:
+    if not db.is_admin(message.from_user.id):
+        return
+    match = TIME_RE.match(message.text.strip())
+    if not match:
+        await message.answer(
+            "❌ Не понял. Отправьте время в формате <b>ЧЧ:ММ</b>, "
+            "например <code>19:30</code>.",
+            reply_markup=ad_cancel_kb(),
+            parse_mode="HTML",
+        )
+        return
+
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if hours > 23 or minutes > 59:
+        await message.answer(
+            "❌ Такого времени не бывает. Часы 00–23, минуты 00–59.",
+            reply_markup=ad_cancel_kb(),
+        )
+        return
+
+    text = (db.get_setting("ad_text", "") or "").strip()
+    if not text:
+        await state.clear()
+        await message.answer("⚠️ Сначала задайте текст рекламы.")
+        await show_ad(message, db)
+        return
+
+    tz_name = db.get_setting("timezone", "Europe/Moscow") or "Europe/Moscow"
+    now = datetime.now(resolve_timezone(tz_name))
+    send_at = now.replace(hour=hours, minute=minutes, second=0, microsecond=0)
+    if send_at <= now:
+        send_at += timedelta(days=1)
+
+    ts = int(send_at.timestamp())
+    db.set_setting("ad_at", str(ts))
+    await state.clear()
+    await message.answer(
+        f"✅ Реклама запланирована на <b>{format_dt(ts, tz_name)}</b>.",
+        parse_mode="HTML",
+    )
+    await show_ad(message, db)
+
+
+@router.message(Form.waiting_ad_time)
+async def bad_ad_time(message: Message) -> None:
+    await message.answer(
+        "Отправьте время в формате <b>ЧЧ:ММ</b> или нажмите «Отмена».",
+        reply_markup=ad_cancel_kb(),
+        parse_mode="HTML",
+    )
 
 
 # ---------------------------------------------------------------- прочее

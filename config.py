@@ -46,4 +46,6 @@ DEFAULT_SETTINGS = {
     "last_evening": "",
     "gen_morning": "0",
     "gen_evening": "0",
+    "ad_text": "",
+    "ad_at": "",
 }

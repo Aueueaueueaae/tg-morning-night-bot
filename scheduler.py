@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import time
 from datetime import datetime
 
 from aiogram import Bot
@@ -88,6 +89,40 @@ class DailyScheduler:
                 tz_label(settings.get("timezone", "")),
             )
             await self.broadcast(settings.get(f"{kind}_text", ""), title)
+
+        await self.check_ad()
+
+    async def check_ad(self) -> None:
+        """Разово отправить рекламу, если подошло её время."""
+        settings = self.db.get_settings()
+        raw = (settings.get("ad_at", "") or "").strip()
+        if not raw:
+            return
+        try:
+            due_at = int(raw)
+        except (TypeError, ValueError):
+            log.warning("Некорректное время рекламы %r — сброшено", raw)
+            self.db.set_setting("ad_at", "")
+            return
+
+        if time.time() < due_at:
+            return
+
+        # Сбрасываем до отправки, чтобы реклама не ушла повторно.
+        self.db.set_setting("ad_at", "")
+        text = (settings.get("ad_text", "") or "").strip()
+        if not text:
+            log.warning("Реклама отменена: текст не задан")
+            return
+
+        log.info("Отправка рекламы")
+        sent, failed = await self.broadcast(text, "Реклама")
+        status = f"✅ Реклама отправлена: доставлено {sent}, ошибок {failed}."
+        for admin_id in self.db.list_admins():
+            try:
+                await self.bot.send_message(admin_id, status)
+            except Exception:  # noqa: BLE001
+                pass
 
     async def broadcast(
         self,

@@ -184,3 +184,8 @@ class Database:
     def ensure_admins(self, user_ids: set[int]) -> None:
         for user_id in user_ids:
             self.add_admin(user_id)
+
+    def list_admins(self) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT user_id FROM admins").fetchall()
+        return [int(row["user_id"]) for row in rows]
