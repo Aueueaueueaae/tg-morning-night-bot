@@ -116,13 +116,7 @@ class DailyScheduler:
             return
 
         log.info("Отправка рекламы")
-        sent, failed = await self.broadcast(text, "Реклама")
-        status = f"✅ Реклама отправлена: доставлено {sent}, ошибок {failed}."
-        for admin_id in self.db.list_admins():
-            try:
-                await self.bot.send_message(admin_id, status)
-            except Exception:  # noqa: BLE001
-                pass
+        await self.broadcast(text, "Реклама")
 
     async def broadcast(
         self,

@@ -243,12 +243,15 @@ def ad_view(db: Database) -> tuple[str, InlineKeyboardMarkup]:
         "Текст:",
         preview,
         "",
-        "Отправляется только по вашему запуску — один раз, без ежедневного повтора.",
+        "Запускается только вручную, без ежедневного повтора. "
+        "Можно отправлять несколько реклам в день.",
+        "Запланированная — одна за раз; новая заменяет предыдущую.",
     ]
     if settings.get("enabled") != "1":
         lines += [
             "",
-            "⚠️ Основная рассылка на паузе — реклама не отправится, пока не включите.",
+            "⚠️ Основная рассылка на паузе — запланированная реклама не уйдёт, "
+            "пока не включите. Ручная отправка «сейчас» работает.",
         ]
 
     rows = [
@@ -749,12 +752,7 @@ async def cb_ad_now_yes(
 
     db.set_setting("ad_at", "")
     await callback.answer("Отправляю рекламу…")
-    sent, failed = await scheduler.broadcast(text, "Реклама")
-    await callback.message.answer(
-        f"✅ Реклама отправлена.\n"
-        f"Доставлено: <b>{sent}</b>\nОшибок: <b>{failed}</b>",
-        parse_mode="HTML",
-    )
+    await scheduler.broadcast(text, "Реклама")
     await show_ad(callback, db)
 
 
