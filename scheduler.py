@@ -56,14 +56,16 @@ class DailyScheduler:
             return
 
         tz = resolve_timezone(base.get("timezone", "Europe/Moscow"))
+        now = datetime.now(tz)
+        current_hm = now.strftime("%H:%M")
+        today = now.date().isoformat()
 
         for kind, title in (("morning", "Доброе утро"), ("evening", "Спокойной ночи")):
-            # Читаем настройки и время перед каждым сообщением: админ мог
-            # только что поменять время, пока шла предыдущая рассылка.
+            # Настройки читаем перед каждым сообщением: админ мог поменять
+            # время, пока шла предыдущая рассылка. Время фиксируем на начало
+            # проверки, чтобы второе сообщение не потерялось, если первая
+            # рассылка длилась дольше минуты.
             settings = self.db.get_settings()
-            now = datetime.now(tz)
-            current_hm = now.strftime("%H:%M")
-            today = now.date().isoformat()
             if current_hm != settings.get(f"{kind}_time"):
                 continue
 
